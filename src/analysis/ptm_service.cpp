@@ -23,6 +23,8 @@
 #include <volt/structures/crystal_structure_types.h>
 
 #include <cctype>
+#include <volt/analysis/cluster_rule_provider.h>
+#include <volt/structures/cluster.h>
 #include <string_view>
 #include <utility>
 
@@ -35,6 +37,83 @@
 #include <map>
 
 namespace Volt{
+
+namespace{
+
+// Diamond cluster growth that checks the whole overlap. ClusterBuilder::grow orients a new atom from one triangle (the
+// bond and two common neighbours). That is enough for CNA, which only accepts atoms whose 16-neighbour topology is
+// exact, but PTM also accepts distorted core atoms, and one of them can pass the triangle with a wrong orientation
+// and hand it on to healthy crystal. Here the triangle gives the candidate symmetry, and the neighbour joins only if
+// that symmetry also reproduces every bond the two atoms share (v_jm = v_im - v_ij and v_ji = -v_ij). Where the
+// triangle is right this gives the same symmetry as the default rule.
+class DiamondOverlapClusterRule final : public ClusterRuleProvider{
+public:
+    ClusterRuleDecision tryAssignNeighbor(
+        const StructureAnalysis& sa,
+        const AnalysisContext& context,
+        const Cluster&,
+        int i,
+        int j,
+        int nb,
+        int type,
+        int& outSymmetry
+    ) const override{
+        if(type != StructureType::CUBIC_DIAMOND && type != StructureType::HEX_DIAMOND){
+            return ClusterRuleDecision::Unhandled;
+        }
+        const int si = context.atomSymmetryPermutations->getInt(static_cast<std::size_t>(i));
+        auto vi = [&](int slot) -> const Vector3& {
+            return sa.latticeVector(type, sa.symmetryPermutationEntry(type, si, slot));
+        };
+        std::array<int, 3> matched{-1, -1, i};
+        Matrix3 local, canon;
+        for(int axis = 0; axis < 2; ++axis){
+            const int cn = sa.commonNeighborIndex(type, nb, axis);
+            if(cn < 0) return ClusterRuleDecision::Rejected;
+            matched[static_cast<std::size_t>(axis)] = sa.getNeighbor(i, cn);
+            if(matched[static_cast<std::size_t>(axis)] < 0) return ClusterRuleDecision::Rejected;
+            local.column(axis) = vi(cn) - vi(nb);
+        }
+        local.column(2) = -vi(nb);
+        for(int axis = 0; axis < 3; ++axis){
+            const int back = sa.findNeighbor(j, matched[static_cast<std::size_t>(axis)]);
+            if(back < 0) return ClusterRuleDecision::Rejected;
+            canon.column(axis) = sa.latticeVector(type, back);
+        }
+        Matrix3 canonInverse;
+        if(!canon.inverse(canonInverse)) return ClusterRuleDecision::Rejected;
+        const Matrix3 transition = local * canonInverse;
+        const std::uint64_t allowed = static_cast<std::uint64_t>(
+            context.atomAllowedSymmetryMasks->getInt64(static_cast<std::size_t>(j)));
+        const int count = sa.symmetryPermutationCount(type);
+        int sj = -1;
+        for(int k = 0; k < count && k < 63; ++k){
+            if((allowed & (std::uint64_t{1} << k)) &&
+               transition.equals(sa.symmetryTransformation(type, k), CA_TRANSITION_MATRIX_EPSILON)){
+                sj = k;
+                break;
+            }
+        }
+        if(sj < 0) return ClusterRuleDecision::Rejected;
+        auto vj = [&](int slot) -> const Vector3& {
+            return sa.latticeVector(type, sa.symmetryPermutationEntry(type, sj, slot));
+        };
+        const int ti = sa.findNeighbor(j, i);
+        if(ti >= 0 && !(vj(ti) + vi(nb)).isZero(1e-6)) return ClusterRuleDecision::Rejected;
+        const int n = sa.numberOfNeighbors(i);
+        for(int k = 0; k < n; ++k){
+            const int m = sa.getNeighbor(i, k);
+            if(m < 0 || m == j) continue;
+            const int t = sa.findNeighbor(j, m);
+            if(t < 0) continue;
+            if(!(vj(t) - (vi(k) - vi(nb))).isZero(1e-6)) return ClusterRuleDecision::Rejected;
+        }
+        outSymmetry = sj;
+        return ClusterRuleDecision::Accepted;
+    }
+};
+
+}
 
 Matrix3 PolyhedralTemplateMatchingService::quaternionToMatrix(const Quaternion& orientation){
     const Quaternion normalized = orientation.normalized();
@@ -204,7 +283,9 @@ json PolyhedralTemplateMatchingService::compute(
             }
         }
 
-        if(context.inputCrystalType == LATTICE_SC){
+        if(context.inputCrystalType == LATTICE_CUBIC_DIAMOND || context.inputCrystalType == LATTICE_HEX_DIAMOND){
+            analysis.setClusterRuleProvider(std::make_shared<DiamondOverlapClusterRule>());
+        }else if(context.inputCrystalType == LATTICE_SC){
             analysis.setClusterRuleProvider(
                 std::make_shared<OrientationClusterRuleProvider>(buildOrientationClusterStates(ptmAtomStates))
             );
@@ -213,7 +294,15 @@ json PolyhedralTemplateMatchingService::compute(
         ClusterBuilder clusterBuilder(analysis, context);
         const BuiltClusters clusters = clusterBuilder.build(_dissolveSmallClusters);
         steps.next();
-        normalizeReconstructedClusterGraphForExport(analysis, context);
+        // The export canonicalizer re-derives the symmetry of every atom in a second breadth-first pass that orients
+        // each neighbour from a single triangle of bonds, which would undo DiamondOverlapClusterRule: with the
+        // distorted core atoms that PTM accepts it rotates whole regions of healthy crystal and leaves bonds whose two
+        // ends disagree on their ideal vector. For diamond inputs the symmetries of the cluster builder are kept.
+        const bool diamondInput =
+            context.inputCrystalType == LATTICE_CUBIC_DIAMOND || context.inputCrystalType == LATTICE_HEX_DIAMOND;
+        if(!diamondInput){
+            normalizeReconstructedClusterGraphForExport(analysis, context);
+        }
         log.dump(clusters);
         steps.next();
 
