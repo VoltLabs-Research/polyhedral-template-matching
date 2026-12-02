@@ -282,6 +282,11 @@ public:
             return _bestTemplateIndex;
         }
 
+        // Neighbourhood of the last matched atom in template order (atom_indices[1..num-1]).
+        const ptm_atomicenv_t& environment() const{
+            return _env;
+        }
+
         int numTemplateNeighbors() const;
         int getNearestNeighborIndex(int index) const;
         int getTemplateNeighborIndex(int index) const;

@@ -16,6 +16,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <stdexcept>
+#include <string>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -23,6 +26,91 @@
 namespace Volt{
 
 namespace PtmStructureAnalysisDetail{
+
+// CNA slot of every neighbour of each PTM diamond template (index: template slot, 0-based; value: slot of the CNA
+// coordination structure). It comes from the proper rotation that takes the template onto the CNA lattice vectors,
+// found from two first neighbours and checked on all sixteen, so the neighbours that PTM matched can be handed to
+// DXA in the same canonical order as the CNA ordering produces.
+std::vector<std::array<int, 16>> ptmDiamondSlotMaps(int structureType){
+    const bool cubic = structureType == StructureType::CUBIC_DIAMOND;
+    const ptm::refdata_t* ref = ptm::refdata[cubic ? PTM_MATCH_DCUB : PTM_MATCH_DHEX];
+    const int numTemplates = cubic ? 2 : 4;   // ptm_template_dcub[2], ptm_template_dhex[4]
+    const CoordinationStructure& coord = CoordinationStructures::getCoordStruct(structureType);
+    if(coord.numNeighbors != 16 || ref->num_nbrs != 16){
+        throw std::runtime_error("PTM diamond ordering: expected 16 neighbours.");
+    }
+    using V = std::array<double, 3>;
+    auto dot = [](const V& a, const V& b){ return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    auto norm = [&](const V& a){ return std::sqrt(dot(a, a)); };
+    auto frame = [&](const V& a, const V& b){
+        std::array<V, 3> e;
+        const double la = norm(a);
+        e[0] = {a[0] / la, a[1] / la, a[2] / la};
+        const double p = dot(b, e[0]);
+        const V c = {b[0] - p * e[0][0], b[1] - p * e[0][1], b[2] - p * e[0][2]};
+        const double lc = norm(c);
+        e[1] = {c[0] / lc, c[1] / lc, c[2] / lc};
+        e[2] = {e[0][1] * e[1][2] - e[0][2] * e[1][1], e[0][2] * e[1][0] - e[0][0] * e[1][2], e[0][0] * e[1][1] - e[0][1] * e[1][0]};
+        return e;
+    };
+    std::vector<V> C(16);
+    double shortest = std::numeric_limits<double>::max();
+    for(int j = 0; j < 16; ++j){
+        const Vector3& v = coord.latticeVectors[static_cast<std::size_t>(j)];
+        C[static_cast<std::size_t>(j)] = {v.x(), v.y(), v.z()};
+        shortest = std::min(shortest, norm(C[static_cast<std::size_t>(j)]));
+    }
+    std::vector<int> inner;
+    for(int j = 0; j < 16; ++j){
+        V& c = C[static_cast<std::size_t>(j)];
+        if(norm(c) < shortest * 1.05) inner.push_back(j);
+        c = {c[0] / shortest, c[1] / shortest, c[2] / shortest};
+    }
+
+    std::vector<std::array<int, 16>> maps(static_cast<std::size_t>(numTemplates));
+    for(int t = 0; t < numTemplates; ++t){
+        std::vector<V> T(16);
+        for(int k = 0; k < 16; ++k){
+            const double* q = ref->points[t][k + 1];
+            T[static_cast<std::size_t>(k)] = {q[0], q[1], q[2]};
+        }
+        const double s = norm(T[0]);
+        for(auto& v : T) v = {v[0] / s, v[1] / s, v[2] / s};
+        const auto E = frame(T[0], T[1]);
+        bool found = false;
+        for(int p : inner){
+            for(int q : inner){
+                if(p == q || found) continue;
+                const auto F = frame(C[static_cast<std::size_t>(p)], C[static_cast<std::size_t>(q)]);
+                std::array<int, 16> map{};
+                std::array<bool, 16> used{};
+                bool ok = true;
+                for(int k = 0; k < 16 && ok; ++k){
+                    V r{0.0, 0.0, 0.0};
+                    for(int a = 0; a < 3; ++a){
+                        const double c = dot(E[static_cast<std::size_t>(a)], T[static_cast<std::size_t>(k)]);
+                        for(int x = 0; x < 3; ++x) r[static_cast<std::size_t>(x)] += c * F[static_cast<std::size_t>(a)][static_cast<std::size_t>(x)];
+                    }
+                    int hit = -1;
+                    for(int j = 0; j < 16; ++j){
+                        const V& cj = C[static_cast<std::size_t>(j)];
+                        const V d = {r[0] - cj[0], r[1] - cj[1], r[2] - cj[2]};
+                        if(!used[static_cast<std::size_t>(j)] && norm(d) < 1e-3){ hit = j; break; }
+                    }
+                    if(hit < 0){ ok = false; break; }
+                    used[static_cast<std::size_t>(hit)] = true;
+                    map[static_cast<std::size_t>(k)] = hit;
+                }
+                if(ok){ maps[static_cast<std::size_t>(t)] = map; found = true; }
+            }
+        }
+        if(!found){
+            throw std::runtime_error("PTM diamond ordering: template " + std::to_string(t) + " does not map onto the CNA lattice vectors.");
+        }
+    }
+    return maps;
+}
+
 
 bool setupPTM(StructureContext& context, PTM& ptm, size_t particleCount, bool collectDefGradient,
               int structureCheckFlags, const int* particleTypes){
@@ -159,6 +247,21 @@ void determineLocalStructuresWithPTM(
     std::vector<uint64_t> correspondenceCodes(N, 0ull);
     std::vector<int> localCounts(N, 0);
     PtmDiamondShells diamondShells;
+    // Diamond: the 16 neighbours that PTM matched, in CNA canonical order, so that an atom PTM recognises keeps its
+    // neighbour shell when the CNA ordering below fails, instead of being set to Other.
+    std::vector<std::array<int, 16>> ptmDiamondNeighbors;
+    std::vector<unsigned char> ptmDiamondShellValid;
+    std::vector<std::array<int, 16>> cubicSlotMaps, hexSlotMaps;
+    if(reorderDiamondShells){
+        ensureCoordinationStructuresInitialized();
+        cubicSlotMaps = PtmStructureAnalysisDetail::ptmDiamondSlotMaps(StructureType::CUBIC_DIAMOND);
+        hexSlotMaps = PtmStructureAnalysisDetail::ptmDiamondSlotMaps(StructureType::HEX_DIAMOND);
+        ptmDiamondNeighbors.resize(N);
+        for(auto& row : ptmDiamondNeighbors){
+            row.fill(-1);
+        }
+        ptmDiamondShellValid.assign(N, 0);
+    }
 
     tbb::enumerable_thread_specific<PTM::Kernel> kernels([&ptm]{ return PTM::Kernel(ptm); });
     static constexpr int kRmsdHistogramBins = 2000;
@@ -259,6 +362,21 @@ void determineLocalStructuresWithPTM(
             neighborCountsData[i] = neighborCount;
             correspondenceCodes[i] = kernel.correspondencesCode();
 
+            if(reorderDiamondShells && neighborCount == 16 &&
+               (type == StructureType::CUBIC_DIAMOND || type == StructureType::HEX_DIAMOND)){
+                const auto& maps = (type == StructureType::CUBIC_DIAMOND) ? cubicSlotMaps : hexSlotMaps;
+                const int t = kernel.bestTemplateIndex();
+                const ptm_atomicenv_t& matched = kernel.environment();
+                if(t >= 0 && t < static_cast<int>(maps.size()) && matched.num == 17){
+                    auto& row = ptmDiamondNeighbors[i];
+                    for(int k = 0; k < 16; ++k){
+                        row[static_cast<std::size_t>(maps[static_cast<std::size_t>(t)][static_cast<std::size_t>(k)])] =
+                            static_cast<int>(matched.atom_indices[k + 1]);
+                    }
+                    ptmDiamondShellValid[i] = 1;
+                }
+            }
+
             if(atomStates){
                 auto& atomState = (*atomStates)[i];
                 atomState.orientation = kernel.orientation().normalized();
@@ -349,11 +467,13 @@ void determineLocalStructuresWithPTM(
                 }
 
                 int cnaOrderedCount = 0;
+                std::array<int, MAX_NEIGHBORS> cnaOrdered;
+                cnaOrdered.fill(-1);
                 if(diamondCoordinationStructures.determineLocalStructure(
                     diamondOrderingFinder,
                     static_cast<int>(i),
                     &cnaOrderedCount,
-                    diamondShells.neighbors[i].data()
+                    cnaOrdered.data()
                 ) > 0.0){
                     const int cnaOrderedType = cnaOrderedStructureTypes->getInt(i);
                     if(
@@ -363,9 +483,15 @@ void determineLocalStructuresWithPTM(
                         if(cnaOrderedType != structureType){
                             structureTypesData[i] = cnaOrderedType;
                         }
+                        diamondShells.neighbors[i] = cnaOrdered;
                         diamondShells.valid[i] = 1;
                         continue;
                     }
+                }
+                // The CNA ordering failed (a distorted environment that PTM still matches): use the PTM order.
+                if(ptmDiamondShellValid[i]){
+                    std::copy(ptmDiamondNeighbors[i].begin(), ptmDiamondNeighbors[i].end(), diamondShells.neighbors[i].begin());
+                    diamondShells.valid[i] = 1;
                 }
             }
             diamondProgress.advance(range.size());
